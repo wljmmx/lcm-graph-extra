@@ -1,10 +1,10 @@
 /**
- * SDK 2026.10.4 转录能力适配 —— **只读部分（P0 探测 + P1 枚举）**。
+ * SDK 2026.12.11 转录能力适配 —— **只读部分（P0 探测 + P1 枚举）**。
  *
  * 本模块刻意不做任何写盘操作。写能力（`runtimeContext.rewriteTranscriptEntries`）
  * 留待后续阶段，且必须先以 observe-only 方式验证判定准确性。
  *
- * ── 机制（依据 openclaw 2026.10.4 dist 源码，非推测）────────────────────
+ * ── 机制（依据 openclaw 2026.12.11 dist 源码 + 官方文档，非推测）──────────
  *
  * 1) **注入位置唯一**：该能力只在 `maintain()` 的 runtimeContext 中出现
  *    （`context-engine-maintenance-*.mjs` 的 buildContextEngineMaintenanceRuntimeContext）。
@@ -19,14 +19,21 @@
  * 5) `allowedRewriteSuffixEntryIds` 在 10.4 中**无运行时实现**（仅 .d.ts 声明），传入无效果。
  *
  * ── entryId 来源（可行性关键）──────────────────────────────────────
- * `openclaw/plugin-sdk/session-transcript-runtime` 导出
- * `readVisibleSessionTranscriptMessageEntries(...)`，按身份返回
- * `{ entryId, parentId, seq, message, role, createdAt?, idempotencyKey? }`。
- * 注意：该子路径在 2026.10.4 的 exports 中**未声明 types**（JS-only），
- * 且属内部子路径、跨版本可能变动 —— 故此处一律动态 import + 软失败。
+ * 2026.12.11 为 context engine 新增了**带类型**的专用子路径
+ * `openclaw/plugin-sdk/context-engine-transcript-runtime`，文档要求引擎
+ * 「用 readSessionTranscriptVisibleMessageDelta 跟踪宿主转录」，且明确禁止直接读转录文件。
+ * 该子路径导出 `SessionTranscriptMessageEntry`（`entryId/parentId/seq/message/role/
+ * createdAt/idempotencyKey/supersedesEntryId`），正是本模块需要的形状。
+ *
+ * 实现策略（跨版本兼容）：
+ *   1. 首选 typed 子路径 `readSessionTranscriptVisibleMessageDelta`（无 cursor ⇒ 从头读，
+ *      循环 isMore 直到读完或触达页上限）；
+ *   2. 回退旧宿主：`session-transcript-runtime` 的
+ *      `readVisibleSessionTranscriptMessageEntries`（至今仍是 JS-only，无 types）；
+ *   3. 两者皆不可用 / 抛错 ⇒ 返回空数组（软失败）。
  */
 
-/** 仅识别为「可见消息条目」的最小结构（对齐宿主 projectVisibleMessageEntry 的返回形状） */
+/** 仅识别为「可见消息条目」的最小结构（对齐宿主 SessionTranscriptMessageEntry） */
 export interface VisibleTranscriptEntry {
   entryId: string;
   parentId?: string | null;
@@ -35,6 +42,8 @@ export interface VisibleTranscriptEntry {
   role?: string;
   createdAt?: string;
   idempotencyKey?: string;
+  /** 2026.12.11 新增：转录改写重新追加时被替换的原条目 id */
+  supersedesEntryId?: string;
 }
 
 /** P0：改写能力探测结果 */
@@ -64,6 +73,86 @@ export function probeTranscriptRewriteCapability(
   return { available: true };
 }
 
+/** P1：单次读取的最大条目数 / 字节数（对齐宿主上限：10,000 条 / 64 MiB） */
+const TRANSCRIPT_READ_MAX_MESSAGES = 10_000;
+const TRANSCRIPT_READ_MAX_BYTES = 64 * 1024 * 1024;
+/** P1：分页上限（防止异常宿主返回恒 hasMore 时无限循环） */
+const TRANSCRIPT_READ_MAX_PAGES = 20;
+
+function normalizeEntries(raw: unknown): VisibleTranscriptEntry[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.filter(
+    (e): e is VisibleTranscriptEntry =>
+      !!e && typeof (e as VisibleTranscriptEntry).entryId === 'string',
+  );
+}
+
+/**
+ * 首选路径（2026.12.11 typed）：分页 drain `readSessionTranscriptVisibleMessageDelta`。
+ *
+ * 无 `cursor` 即「首次读取」：按 `start` 语义从头（`"transcript"` = 首条活动路径消息）
+ * 开始返回，循环 `hasMore` 直到读完或触达页上限。
+ * 宿主 `SessionTranscriptReadFenceError`（跨过当前轮准入栅栏）视为不可读 ⇒ 空数组。
+ */
+async function readViaContextEngineRuntime(query: Record<string, unknown>): Promise<VisibleTranscriptEntry[] | null> {
+  let mod: Record<string, any>;
+  try {
+    mod = await import('openclaw/plugin-sdk/context-engine-transcript-runtime');
+    // 属性访问放在 try 内：部分 ESM 装载器/桩对未导出成员直接抛错，
+    // 不能假定「缺失成员 === undefined」。
+    if (typeof mod.readSessionTranscriptVisibleMessageDelta !== 'function') return null;
+  } catch {
+    return null; // 旧宿主无该子路径 → 交给回退路径
+  }
+  const read = mod.readSessionTranscriptVisibleMessageDelta as (req: Record<string, unknown>) => Promise<unknown>;
+  const fenceError = mod.SessionTranscriptReadFenceError;
+
+  const out: VisibleTranscriptEntry[] = [];
+  let cursor: string | undefined;
+
+  try {
+    for (let page = 0; page < TRANSCRIPT_READ_MAX_PAGES; page++) {
+      const result = await read({
+        ...query,
+        cursor,
+        maxMessages: TRANSCRIPT_READ_MAX_MESSAGES,
+        maxBytes: TRANSCRIPT_READ_MAX_BYTES,
+        // 从头覆盖整个活动路径：本模块的目标是找出全量回放检查点（幂等剥离），
+        // 而非增量跟踪，故不使用 "reset-window"（那会跳过 reset 之前的历史）。
+        start: 'transcript',
+      });
+      // 宿主可能返回 page / reset / unavailable / missing 四类结果；
+      // .d.ts 仅建模 page，故按运行时形状判定。
+      const kind = (result as any)?.kind;
+      // 非 page（reset / unavailable / missing）是宿主给出的确定性答复，不再回退旧路径
+      if (kind !== 'page') return out;
+      out.push(...normalizeEntries((result as any).entries));
+      if (!(result as any).hasMore) break;
+      const next = (result as any).cursor;
+      if (typeof next !== 'string' || !next) break;
+      cursor = next;
+    }
+    return out;
+  } catch (err) {
+    if (typeof fenceError === 'function' && err instanceof fenceError) return [];
+    // 其他异常：已读到的部分仍可用；一无所得则交给回退路径
+    return out.length > 0 ? out : null;
+  }
+}
+
+/** 回退路径（≤2026.11，JS-only）：一次性读取全部可见消息条目 */
+async function readViaLegacySessionRuntime(query: Record<string, unknown>): Promise<VisibleTranscriptEntry[]> {
+  try {
+    // @ts-ignore - 旧宿主回退：该子路径在 2026.12.11 的 exports 中仍未声明 types（JS-only）
+    const mod: Record<string, unknown> = await import('openclaw/plugin-sdk/session-transcript-runtime');
+    const read = mod.readVisibleSessionTranscriptMessageEntries;
+    if (typeof read !== 'function') return [];
+    const raw = await (read as (q: Record<string, unknown>) => Promise<unknown>)(query);
+    return normalizeEntries(raw);
+  } catch {
+    return [];
+  }}
+
 /**
  * P1（只读）：按会话身份枚举可见转录消息条目。
  *
@@ -79,27 +168,14 @@ export async function readVisibleTranscriptEntries(params: {
   const sessionKey = typeof params.sessionKey === 'string' ? params.sessionKey.trim() : '';
   if (!sessionKey) return [];
 
-  try {
-    // @ts-ignore - 该 SDK 子路径在 2026.10.4 exports 中未声明 types（JS-only），仅有运行时导出
-    const mod: Record<string, unknown> = await import('openclaw/plugin-sdk/session-transcript-runtime');
-    const read = mod.readVisibleSessionTranscriptMessageEntries;
-    if (typeof read !== 'function') return [];
+  const query: Record<string, unknown> = { sessionKey };
+  if (typeof params.sessionId === 'string' && params.sessionId) query.sessionId = params.sessionId;
+  if (typeof params.agentId === 'string' && params.agentId) query.agentId = params.agentId;
+  if (typeof params.storePath === 'string' && params.storePath) query.storePath = params.storePath;
 
-    const query: Record<string, unknown> = { sessionKey };
-    if (typeof params.sessionId === 'string' && params.sessionId) query.sessionId = params.sessionId;
-    if (typeof params.agentId === 'string' && params.agentId) query.agentId = params.agentId;
-    if (typeof params.storePath === 'string' && params.storePath) query.storePath = params.storePath;
-
-    const raw = await (read as (q: Record<string, unknown>) => Promise<unknown>)(query);
-    if (!Array.isArray(raw)) return [];
-    return raw.filter(
-      (e): e is VisibleTranscriptEntry =>
-        !!e && typeof (e as VisibleTranscriptEntry).entryId === 'string',
-    );
-  } catch {
-    // 旧宿主无该子路径 / 导入或读取失败 —— 软失败
-    return [];
-  }
+  const typed = await readViaContextEngineRuntime(query);
+  if (typed !== null) return typed;
+  return readViaLegacySessionRuntime(query);
 }
 
 /** P1（纯函数）：对枚举结果做轻量摘要，供诊断日志使用 */

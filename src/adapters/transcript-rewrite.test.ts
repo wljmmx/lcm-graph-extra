@@ -1,4 +1,4 @@
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import {
   probeTranscriptRewriteCapability,
   readVisibleTranscriptEntries,
@@ -61,17 +61,116 @@ describe('readVisibleTranscriptEntries（P1，只读、软失败）', () => {
     await expect(readVisibleTranscriptEntries({ sessionKey: '   ' })).resolves.toEqual([]);
   });
 
-  it('SDK 子路径不可解析（旧宿主 / 测试环境无 openclaw）时软失败返回空数组', async () => {
-    // 测试环境未安装 openclaw，动态 import 必然失败 —— 正好锁定「绝不抛错」的降级契约
-    const out = await readVisibleTranscriptEntries({
-      sessionKey: 'sk-1',
-      sessionId: 'sid-1',
-      agentId: 'agent-1',
-      storePath: '/store',
-    });
-    expect(out).toEqual([]);
+  it('typed 与 legacy 子路径都不可用（旧宿主）时软失败返回空数组', async () => {
+    vi.resetModules();
+    // typed 子路径存在但未导出读取函数 → 走回退；legacy 同样缺失 → 空数组
+    vi.doMock('openclaw/plugin-sdk/context-engine-transcript-runtime', () => ({}));
+    vi.doMock('openclaw/plugin-sdk/session-transcript-runtime', () => ({}));
+    try {
+      const mod = await import('./transcript-rewrite');
+      const out = await mod.readVisibleTranscriptEntries({
+        sessionKey: 'sk-1',
+        sessionId: 'sid-1',
+        agentId: 'agent-1',
+        storePath: '/store',
+      });
+      expect(out).toEqual([]);
+    } finally {
+      vi.doUnmock('openclaw/plugin-sdk/context-engine-transcript-runtime');
+      vi.doUnmock('openclaw/plugin-sdk/session-transcript-runtime');
+      vi.resetModules();
+    }
   });
 });
+
+/**
+ * SDK 2026.12.11：context engine 专用带类型子路径的读取契约。
+ *
+ * 通过 vi.doMock 模拟宿主，锁定三条规则：
+ *  1) 无 cursor 首次读 → 以 `start: "transcript"` 从头分页 drain 直到 hasMore=false；
+ *  2) 非 page 结果（reset/unavailable/missing）是确定性答复 → 不再回退旧路径；
+ *  3) SessionTranscriptReadFenceError（跨当前轮准入栅栏）→ 返回空数组，不抛错。
+ */
+describe('readVisibleTranscriptEntries（2026.12.11 typed 子路径）', () => {
+  afterEach(() => {
+    vi.doUnmock('openclaw/plugin-sdk/context-engine-transcript-runtime');
+    vi.resetModules();
+  });
+
+  async function loadWithHost(host: Record<string, unknown>) {
+    vi.resetModules();
+    vi.doMock('openclaw/plugin-sdk/context-engine-transcript-runtime', () => host);
+    return await import('./transcript-rewrite');
+  }
+
+  it('分页 drain 直到 hasMore=false，并透传 storePath', async () => {
+    const calls: Array<Record<string, unknown>> = [];
+    const mod = await loadWithHost({
+      SessionTranscriptReadFenceError: class extends Error {},
+      readSessionTranscriptVisibleMessageDelta: async (req: Record<string, unknown>) => {
+        calls.push(req);
+        if (!req.cursor) {
+          return {
+            kind: 'page',
+            cursor: 'c1',
+            entries: [{ entryId: 'e1', role: 'user' }, { entryId: 'e2', role: 'assistant' }],
+            hasMore: true,
+          };
+        }
+        return {
+          kind: 'page',
+          cursor: 'c2',
+          entries: [{ entryId: 'e3', role: 'assistant' }],
+          hasMore: false,
+        };
+      },
+    });
+
+    const out = await mod.readVisibleTranscriptEntries({
+      sessionKey: 'sk-1',
+      sessionId: 'sid-1',
+      storePath: '/store',
+    });
+
+    expect(out.map((e: VisibleTranscriptEntry) => e.entryId)).toEqual(['e1', 'e2', 'e3']);
+    expect(calls).toHaveLength(2);
+    expect(calls[0].start).toBe('transcript');
+    expect(calls[0].storePath).toBe('/store');
+    expect(calls[0].cursor).toBeUndefined();
+    expect(calls[1].cursor).toBe('c1');
+  });
+
+  it('reset / unavailable / missing 视为确定性答复，不再回退旧路径', async () => {
+    const legacy = vi.fn();
+    vi.doMock('openclaw/plugin-sdk/session-transcript-runtime', () => ({
+      readVisibleSessionTranscriptMessageEntries: legacy,
+    }));
+    const mod = await loadWithHost({
+      SessionTranscriptReadFenceError: class extends Error {},
+      readSessionTranscriptVisibleMessageDelta: async () => ({
+        kind: 'unavailable',
+        reason: 'projection_rebuilding',
+      }),
+    });
+
+    await expect(mod.readVisibleTranscriptEntries({ sessionKey: 'sk-1' })).resolves.toEqual([]);
+    expect(legacy).not.toHaveBeenCalled();
+    vi.doUnmock('openclaw/plugin-sdk/session-transcript-runtime');
+  });
+
+  it('准入栅栏异常（SessionTranscriptReadFenceError）软失败为空数组', async () => {
+    class Fence extends Error {}
+    const mod = await loadWithHost({
+      SessionTranscriptReadFenceError: Fence,
+      readSessionTranscriptVisibleMessageDelta: async () => {
+        throw new Fence('crossed current turn fence');
+      },
+    });
+
+    await expect(mod.readVisibleTranscriptEntries({ sessionKey: 'sk-1' })).resolves.toEqual([]);
+  });
+});
+
 
 describe('summarizeTranscriptEntries（P1，纯函数）', () => {
   it('按 role 计数，缺失 role 归入 unknown', () => {

@@ -680,15 +680,19 @@ const pluginEntry: any = definePluginEntry({
           turnAdvancementIdempotency: 'atomic-idempotent-v1',
         },
         // 仅接受所需 host 注入字段，避免未知字段干扰 assemble/compact。
-        // SDK 2026.8.1 契约（docs.openclaw.ai/concepts/context-engine）：
+        // SDK 2026.12.11 契约（docs/plugins/architecture-internals/context-engines）：
         // CONTEXT_ENGINE_HOST_PARAMS = { sessionKey, prompt, runtimeSettings,
-        // sessionTarget, runtimeContext, abortSignal }，host 按本声明做交集投影，
-        // 未声明的字段不会被注入（compact 的 abortSignal 例外恒保留）。
+        // sessionTarget, runtimeContext, abortSignal, onProgress }，host 按本声明做
+        // 交集投影，未声明的字段不会被注入（compact 的 abortSignal 例外恒保留）。
         // 必须包含 abortSignal：stop/shutdown 的取消信号经它传给 maintain()，
         // 缺失会被 host 剥掉 → 后台维护无法被取消（SDK registry
         // projectContextEngineHostParams 的过滤规则）。
         // sessionTarget：maintain/compact 的会话目标（含 store scope）透传给下游。
-        acceptedHostParams: ['sessionKey', 'prompt', 'runtimeContext', 'runtimeSettings', 'sessionTarget', 'abortSignal'],
+        // onProgress（2026.12.11 新增）：compact 的「有效进展」回调，每次调用刷新宿主
+        // 的无进展看门狗（不新增定时器，也不突破 10 个超时窗口的总上限）。
+        // 未声明即拿不到回调，只能享受单窗口超时 —— 本插件 compact 走远端 LLM 摘要，
+        // 耗时可超单窗口，故显式声明并在真实推进点回报。
+        acceptedHostParams: ['sessionKey', 'prompt', 'runtimeContext', 'runtimeSettings', 'sessionTarget', 'abortSignal', 'onProgress'],
         // SDK ContextEngineOperation = "agent-run" | "manual-compact" | "subagent-spawn"
         // 为每个 operation 声明所需 host capabilities，确保 SDK 在 host 不支持时
         // 抛出明确错误而非静默降级。
@@ -792,7 +796,10 @@ const pluginEntry: any = definePluginEntry({
         }
       },
 
-      async ingest(params: { sessionId: string; sessionKey?: string; message: any; isHeartbeat?: boolean }) {
+      // SDK 2026.12.11：`isHeartbeat` 已从 ContextEngine 的 ingest/ingestBatch/
+      // afterTurn/commitTurn 参数中移除（改为由 runtimeContext 承载运行来源信息），
+      // 此处本地签名同步删除，避免按已废弃字段做判断。
+      async ingest(params: { sessionId: string; sessionKey?: string; message: any }) {
         // Forward to lossless-claw for actual message storage
         // 防挂起兜底（10s）：ingest 在 host 消息写入关键路径上，lossless-claw
         // 内部锁被压缩持有时会阻塞整个轮次；到期放弃本条（消息仍在转录层，
@@ -858,7 +865,6 @@ const pluginEntry: any = definePluginEntry({
         sessionTarget?: any; // SDK: ContextEngineSessionTarget
         runtimeContext?: Record<string, unknown>;
         runtimeSettings?: any;
-        isHeartbeat?: boolean;
       }) {
         try {
           // 竞态修复：host 在逻辑轮开始前 drain outbox 调用 commitTurn，
@@ -1003,6 +1009,23 @@ const pluginEntry: any = definePluginEntry({
             }
           }
           _activeModelContextWindow = modelCtx;
+        }
+
+        // SDK 2026.12.11：mid-turn 工具循环装配会注入 `budget`（宿主实测的下一请求规模：
+        // promptTokens / contextWindowTokens / reserveTokens / source / compactionDeclined）。
+        // 仅作诊断归因，不参与本地压力估算 —— 宿主测的是上一请求（provider 上报 +
+        // 追加内容估算），与本插件对 assemble 输入做的本地估算口径不同，混用会让
+        // 压力等级在同一轮内抖动（见 docs/plugins/architecture-internals/context-engines）。
+        const _hostBudget = (params as any)?.budget;
+        if (_hostBudget && typeof _hostBudget === 'object') {
+          logger?.debug?.('[assemble] host budget (mid-turn tool loop)', {
+            sessionKey: (params as any)?.sessionKey,
+            promptTokens: (_hostBudget as any).promptTokens,
+            contextWindowTokens: (_hostBudget as any).contextWindowTokens,
+            reserveTokens: (_hostBudget as any).reserveTokens,
+            source: (_hostBudget as any).source,
+            compactionDeclined: (_hostBudget as any).compactionDeclined,
+          });
         }
 
         // BUGFIX: 确保子系统初始化完成后再构造 AssembleContext。
@@ -1151,6 +1174,31 @@ const pluginEntry: any = definePluginEntry({
           }
 
           // ------------------------------------------------------------------
+          // SDK 2026.12.11 compact 契约新增字段
+          //
+          // reason?: "manual" | "preflight" | "overflow" | "budget" | "timeout"
+          //   —— 宿主为何请求压缩。仅用于诊断归因（指标/日志），不改变压缩策略，
+          //      避免不同宿主触发路径产生行为分叉。
+          // onProgress?: () => void
+          //   —— 「有效进展」回报。需在 info.acceptedHostParams 中声明才注入；
+          //      每次调用刷新宿主的无进展看门狗（不新增定时器，也不突破 10 个
+          //      超时窗口的总上限）。禁止当 keepalive 用，只在真实推进点调用。
+          // ------------------------------------------------------------------
+          const _compactReason = (params as any).reason;
+          const _hostOnProgress = (params as any).onProgress;
+          const _reportProgress: () => void = typeof _hostOnProgress === 'function'
+            ? () => {
+                try { _hostOnProgress(); } catch { /* 宿主回调异常不得中断压缩 */ }
+              }
+            : () => { /* 旧宿主未提供：静默降级 */ };
+          if (typeof _compactReason === 'string' && _compactReason) {
+            logger?.debug?.('[compact] host-requested reason', {
+              reason: _compactReason,
+              sessionKey: params.sessionKey,
+            });
+          }
+
+          // ------------------------------------------------------------------
           // SDK 2026.10.4 对齐：转录后端判定与身份化会话目标
           //
           // 10.4 的 compact 契约**已移除 `sessionFile`**，改为 `sessionTarget`（存储无关身份）；
@@ -1176,6 +1224,9 @@ const pluginEntry: any = definePluginEntry({
             logger?.warn?.("compact: init failed", { err: errMsg });
             return compactEarlyExit('init failed: ' + errMsg, 'compact init failed: ' + errMsg);
           }
+
+          // 进展点 1/2：子系统就绪、即将进入重活（DAG 遍历 + LLM 摘要）。
+          _reportProgress();
 
         try {
           // Non-blocking compaction strategy:
@@ -1986,6 +2037,9 @@ const pluginEntry: any = definePluginEntry({
             }
           }
 
+          // 进展点 2/2：摘要已产生、结果已落定，即将返回宿主。
+          _reportProgress();
+
           return {
             ok: true,
             compacted,
@@ -2021,11 +2075,22 @@ const pluginEntry: any = definePluginEntry({
       },
       async maintain(params: any) {
         // S10-1: Periodic maintenance — delegate to lossless-claw + local cleanup
-        // SDK 2026.8.1 契约：maintain 携带 abortSignal（后台 deferred 维护 worker 在
-        // shutdown/stop 时 abort），引擎须在中止时及时停止工作。
+        // SDK 2026.12.11 契约（收紧）：
+        //   「Background maintenance is canceled when a foreground turn needs the session.
+        //     Host-provided LLM calls inherit this signal; engines must forward it to
+        //     other blocking operations and check it before publication. Stop optional
+        //     work, release claims/resources, and **reject after actual cleanup**;
+        //     cancellation must not mark unfinished work complete.」
+        //   ⇒ 中止时不再返回 `{ reason: 'aborted' }` 的「成功」结果，而是在清理后
+        //     抛出 AbortError，避免宿主把未完成的维护当作有效结果。
         const signal = (params as any).abortSignal || (params as any).signal;
+        const abortAfterCleanup = (): never => {
+          const err = new Error('maintenance aborted by host (foreground turn needs the session)');
+          err.name = 'AbortError';
+          throw err;
+        };
         if (signal?.aborted) {
-          return { changed: false, bytesFreed: 0, rewrittenEntries: 0, reason: 'aborted' };
+          abortAfterCleanup();
         }
 
         // abort race：与 lossless-claw 委托 Promise 竞速，host abort 时立即返回，
@@ -2078,15 +2143,16 @@ const pluginEntry: any = definePluginEntry({
               const lcMsg = lcErr instanceof Error ? lcErr.message : String(lcErr);
               if (lcMsg.includes('aborted')) {
                 logger?.debug?.("maintain: lossless-claw delegate aborted by host signal");
-                return { changed: false, bytesFreed: 0, rewrittenEntries: 0, reason: 'aborted' };
+                abortAfterCleanup();
               }
               logger?.debug?.("maintain: lossless-claw delegate failed (non-fatal)", { err: serializeError(lcErr) });
             }
           }
 
-          // abort 复检：委托完成后再确认信号未中止，中止则跳过本地维护
+          // abort 复检：委托完成后再确认信号未中止，中止则跳过本地维护并拒绝
+          // （已完成的委托结果不对外发布，故不标记为成功）
           if (signal?.aborted) {
-            return { changed, bytesFreed, rewrittenEntries, reason: 'aborted' };
+            abortAfterCleanup();
           }
 
           // 3. 转录能力只读诊断（SDK 2026.10.4，P0+P1+P2 observe-only，P3 指标暴露）
@@ -2171,6 +2237,8 @@ const pluginEntry: any = definePluginEntry({
 
           return { changed, bytesFreed, rewrittenEntries };
         } catch (err) {
+          // 中止必须向宿主拒绝（见方法头注释），不得被「非致命」兜底吞成成功结果
+          if (err instanceof Error && err.name === 'AbortError') throw err;
           logger?.warn?.("maintain: failed (non-fatal)", { err: serializeError(err) });
           return { changed: false, bytesFreed: 0, rewrittenEntries: 0, reason: String(err) };
         } finally {
