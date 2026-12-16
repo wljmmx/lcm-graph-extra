@@ -31,6 +31,7 @@ import {
 import { clearDebt } from '../core/debt-manager.js';
 import { resolveContextProfile, SDK_OVERHEAD_TOKENS } from '../config.js';
 import { resolveCompactOptions } from '../config/defaults.js';
+import { shouldRequestHostCompaction } from './host-signals.js';
 import { backgroundTasks } from '../async/task-registry.js';
 import { isMainTurnActive } from '../async/main-turn-gate.js';
 import { serializeError } from '../utils/logger.js';
@@ -1704,6 +1705,34 @@ export async function assemble(ctx: AssembleContext, params: any): Promise<Assem
     } catch (e) { /* non-fatal */
       ctx.logger?.debug?.("recordUxMetrics failed (non-fatal)", { err: e instanceof Error ? e.message : String(e) });
     }
+    // ── SDK 2026.12.11：mid-turn 装配的「请求宿主压缩」信号 ──
+    // 宿主在工具循环内再次装配时会注入 params.budget（宿主实测规模）；只有该场景
+    // 下 requestCompaction 才被采纳 —— 宿主在下一个 settled tool 边界执行
+    // compact({ force: true, reason: 'budget' })。轮次起点的装配不带 budget，
+    // 此处自然不产出该信号（起点压缩仍由本插件自身路径决定）。
+    // 判定只用装配后的本地估算（effectiveTokenCount + 预留），不用
+    // budget.promptTokens：后者是「上一请求」的实测值，本轮可能已压缩过，用它会把
+    // 已缓解的压力重复上报，造成压缩乒乓。
+    // 宿主明确拒绝过（budget.compactionDeclined）时不再请求。
+    let requestCompaction: true | undefined;
+    {
+      // 阈值与 compact() 入口同源（resolveCompactOptions → inputOverflowRatio），
+      // 避免此处另写一份魔数后与压缩路径漂移。
+      const _overflowRatio = resolveCompactOptions(ctx.api.pluginConfig?.lcmMonitor as any).inputOverflowRatio;
+      if (shouldRequestHostCompaction({
+        enabled: ctx.api.pluginConfig?.assemble?.requestCompaction === true,
+        budget: (params as any)?.budget,
+        usedTokens: guardedTokens + additionTokens,
+        windowTokens: contextWindow,
+        overflowRatio: _overflowRatio,
+      })) {
+        requestCompaction = true;
+        ctx.logger?.debug?.('[assemble] requesting host-managed compaction at next tool boundary', {
+          used: guardedTokens + additionTokens,
+          window: contextWindow,
+        });
+      }
+    }
     return {
       messages: guardedMessages,
       estimatedTokens: guardedTokens + additionTokens,
@@ -1711,6 +1740,7 @@ export async function assemble(ctx: AssembleContext, params: any): Promise<Assem
       promptAuthority: validatedAddition ? "preassembly_may_overflow" : "assembled",
       degraded,
       degradedReasons: degraded ? degradedReasons : undefined,
+      ...(requestCompaction ? { requestCompaction } : {}),
     };
   } catch (finalErr) {
     const fe = finalErr instanceof Error ? finalErr : new Error(String(finalErr));

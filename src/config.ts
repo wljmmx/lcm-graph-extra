@@ -71,6 +71,26 @@ export const CompactionConfigSchema = Type.Object({
   keepRecentTokens: Type.Number({ default: 131_072 }),
 });
 
+/**
+ * SDK 2026.12.11 新增的 mid-turn（工具循环内）装配能力开关。
+ *
+ * `activeTurnProjection`：声明 `info.activeTurnProjection = 'tool-results'` 后，
+ *   宿主在工具循环内的每次模型请求前都会再次调用 assemble，并注入 `params.activeTurn`
+ *   （本轮活动消息）。本插件对该活动的处理是**原样回显**（不修改任何消息内容），
+ *   目的只是让引擎在工具循环中获得被咨询的机会（拿到 `params.budget` 实测值）。
+ *   默认关闭：未声明即保持「仅在轮次开始装配」的既有行为。
+ *
+ * `requestCompaction`：mid-turn 装配时，若本插件按自身估算判定「压缩后仍不够」，
+ *   返回 `requestCompaction: true`，请求宿主在下一个 settled tool 边界执行
+ *   `compact({ force: true, reason: 'budget' })`。宿主已拒绝过本次压缩
+ *   （`budget.compactionDeclined`）时不再请求，避免乒乓。
+ *   依赖 `activeTurnProjection` 才有 mid-turn 装配，故单独开启不生效。
+ */
+export const AssembleConfigSchema = Type.Object({
+  activeTurnProjection: Type.Boolean({ default: false }),
+  requestCompaction: Type.Boolean({ default: false }),
+});
+
 export const PluginConfigSchema = Type.Object({
   summaryStrategy: Type.Union([Type.Literal('strategy'), Type.Literal('hybrid'), Type.Literal('full')], { default: 'strategy' }),
   maxGraphDepth: Type.Number({ default: 10, minimum: 1 }),
@@ -81,6 +101,8 @@ export const PluginConfigSchema = Type.Object({
   budgetRatio: Type.Number({ default: 0.3, minimum: 0, maximum: 1 }),
 
   compaction: Type.Optional(CompactionConfigSchema),
+
+  assemble: Type.Optional(AssembleConfigSchema),
 
   experience: Type.Optional(ExperienceConfigSchema),
 

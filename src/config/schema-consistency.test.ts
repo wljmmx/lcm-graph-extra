@@ -75,6 +75,8 @@ describe('openclaw.plugin.json ↔ src/config.ts Schema 一致性', () => {
         'retrieval',
         'llmTimeouts',
         'stubLargeToolPayloads',
+        // SDK 2026.12.11 mid-turn 装配开关（activeTurnProjection / requestCompaction）
+        'assemble',
       ];
       for (const f of keyFields) {
         expect(tsSchemaProps[f], `config.ts 缺少字段 ${f}`).toBeDefined();
@@ -137,6 +139,9 @@ describe('openclaw.plugin.json ↔ src/config.ts Schema 一致性', () => {
       'lcmMonitor.summaryModelContextWindow',
       'lcmMonitor.preCompactCooldownMs',
       'lcmMonitor.compactCooldownMs',
+      // SDK 2026.12.11：mid-turn 装配开关（默认关闭，未声明即维持既有行为）
+      'assemble.activeTurnProjection',
+      'assemble.requestCompaction',
     ];
     for (const p of nestedPaths) {
       it(`${p} 在 config.ts 与 plugin.json 中均存在`, () => {

@@ -647,6 +647,22 @@
           }
         }
       },
+      "assemble": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "activeTurnProjection": {
+            "type": "boolean",
+            "default": false,
+            "description": "SDK 2026.12.11：声明 info.activeTurnProjection='tool-results'，让引擎在工具循环内被再次咨询（活动轮原样回显，不修改任何消息）"
+          },
+          "requestCompaction": {
+            "type": "boolean",
+            "default": false,
+            "description": "SDK 2026.12.11：mid-turn 装配判定压缩后仍不够时，请求宿主在下一个工具边界托管压缩"
+          }
+        }
+      },
       "backupConfig": {
         "type": "object",
         "additionalProperties": false,
@@ -657,8 +673,7 @@
           },
           "retentionDays": {
             "type": "integer",
-            "default": 30
-          },
+            "default": 30          },
           "maxBackups": {
             "type": "integer",
             "default": 10

@@ -85,6 +85,7 @@ const lastAssembleExpIdsBySession = new Map<string, { ids: Array<{ id: string; s
 // R-1: evaluateOutputQuality 已提取到 src/after-turn/quality.ts
 // R-1: assemble 核心逻辑已提取到 src/assemble/index.ts
 import { assemble as assembleCore } from './assemble/index.js';
+import { applyActiveTurnProjection } from './assemble/host-signals.js';
 import type { AssembleContext } from './assemble/types.js';
 // R-1: afterTurn 核心逻辑已提取到 src/after-turn/index.ts
 import { afterTurn as afterTurnCore } from './after-turn/index.js';
@@ -665,12 +666,27 @@ const pluginEntry: any = definePluginEntry({
     // -----------------------------------------------------------------------
     // Context Engine
     // -----------------------------------------------------------------------
+    // SDK 2026.12.11：mid-turn 工具循环投影开关（注册期读取一次，决定 info 声明）。
+    // 未开启则不声明 activeTurnProjection —— 宿主不会在工具循环内再次咨询引擎，
+    // 行为与 2026.10.x 完全一致（安全默认）。
+    // 防御：discovery / tool-discovery 等模式下 api 部分成员是抛错代理，取值失败一律视为关闭。
+    const _activeTurnProjection = (() => {
+      try {
+        return (api as any).pluginConfig?.assemble?.activeTurnProjection === true;
+      } catch {
+        return false;
+      }
+    })();
     api.registerContextEngine("lcm-graph-extra", () => ({
       info: {
         id: "lcm-graph-extra",
         name: "LCM Graph Extra",
         // 与 openclaw.plugin.json / package.json 保持一致
         version: "2.1.13",
+        // SDK 2026.12.11：工具循环内投影。声明后 host 在每次工具调用之间的模型请求前
+        // 再次调用 assemble，并注入 params.activeTurn；引擎必须回传 activeTurn，
+        // 且只允许改工具结果的 content。本插件不改任何消息内容，原样回显。
+        ...(_activeTurnProjection ? { activeTurnProjection: 'tool-results' as const } : {}),
         ownsCompaction: true,
         turnMaintenanceMode: 'background',
         // OpenClaw 2026.7.2+ durable-turn 契约：声明 currentTurnFence + 幂等提交，
@@ -993,6 +1009,14 @@ const pluginEntry: any = definePluginEntry({
         // （蒸馏 / 债务压缩）让路，避免与主模型生成在本地 Ollama 串行排队争抢。
         beginMainTurn(String((params as any)?.sessionKey ?? (params as any)?.session_id ?? ''));
 
+        // SDK 2026.12.11：声明 activeTurnProjection 后，mid-turn 装配必须回传
+        // `activeTurn`，且该值需覆盖本轮所有 assistant tool call。本插件不投影、
+        // 不改任何消息内容 —— 原样回显即满足「覆盖全部 tool call」与「仅允许改
+        // tool result 的 content」两条硬约束。降级/超时出口同样回显，避免宿主
+        // 因结果缺 activeTurn 而把请求判为未装配。
+        const _echoActiveTurn = (r: Record<string, unknown>): any =>
+          applyActiveTurnProjection(r, (params as any)?.activeTurn, _activeTurnProjection);
+
         // 捕获活跃模型 ID，供 compact 回查模型实际上下文窗口
         const modelId = typeof params.model === "string" ? params.model : "";
         if (modelId && _modelRegistry) {
@@ -1048,14 +1072,14 @@ const pluginEntry: any = definePluginEntry({
           } catch (initErr) {
             const msg = initErr instanceof Error ? initErr.message : String(initErr);
             logger?.warn?.("assemble: init failed, returning empty", { err: msg });
-            return {
+            return _echoActiveTurn({
               messages: params.messages ?? [],
               estimatedTokens: 0,
               systemPromptAddition: undefined,
               promptAuthority: "assembled" as const,
               degraded: true,
               degradedReasons: ["init_failed: " + msg],
-            };
+            });
           }
 
           // R-1: 委托给 src/assemble/index.ts（ctx 在 init 后构造，捕获已赋值的闭包变量）
@@ -1097,16 +1121,16 @@ const pluginEntry: any = definePluginEntry({
             deadlineMs: _assembleDeadlineMs,
             sessionKey: params.sessionKey,
           });
-          return {
+          return _echoActiveTurn({
             messages: params.messages ?? [],
             estimatedTokens: 0,
             systemPromptAddition: undefined,
             promptAuthority: "assembled",
             degraded: true,
             degradedReasons: ["assemble_deadline_exceeded"],
-          };
+          });
         }
-        return outcome.value;
+        return _echoActiveTurn(outcome.value);
       },
 
       async afterTurn(params: any) {
