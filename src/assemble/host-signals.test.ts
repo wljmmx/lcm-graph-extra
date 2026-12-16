@@ -2,45 +2,104 @@
  * SDK 2026.12.11 mid-turn 装配信号 —— 纯函数单测。
  *
  * 覆盖两组契约：
- *  - applyActiveTurnProjection：只有「声明了 activeTurnProjection 且宿主注入
- *    activeTurn」时才回显；原样回显（不改消息）以满足宿主「覆盖全部 tool call /
- *    只允许改 tool result content」两条硬约束。
+ *  - findActiveTurnStart / preserveActiveTurnTail：宿主把主动轮拼在
+ *    `params.messages` 末尾并校验 `result.messages` 末 N 条（只允许 toolResult
+ *    的 content 变化），此处必须保障尾部不被本插件改写。
  *  - shouldRequestHostCompaction：开关、budget 存在性、compactionDeclined、
  *    预留量、阈值同源等边界。
  */
 import { describe, it, expect } from 'vitest';
-import { applyActiveTurnProjection, shouldRequestHostCompaction } from './host-signals.js';
+import {
+  findActiveTurnStart,
+  preserveActiveTurnTail,
+  shouldRequestHostCompaction,
+} from './host-signals.js';
 
-describe('applyActiveTurnProjection', () => {
-  const result = { messages: [{ role: 'user', content: 'hi' }], estimatedTokens: 10 };
+const HISTORY = [
+  { role: 'user', content: '上一轮提问' },
+  { role: 'assistant', content: '上一轮回答' },
+];
+const ACTIVE_TURN = [
+  { role: 'user', content: '本轮提问' },
+  { role: 'assistant', content: [{ type: 'tool_use', id: 't1', name: 'read', input: { p: 'a' } }] },
+  { role: 'toolResult', toolCallId: 't1', content: [{ type: 'text', text: 'ok' }], details: { ms: 3 } },
+];
+const INPUT = [...HISTORY, ...ACTIVE_TURN];
 
-  it('开启且存在 activeTurn 时原样回显，且不改动结果其它字段', () => {
-    const activeTurn = [
-      { role: 'assistant', content: [{ type: 'tool_use', id: 't1', name: 'x', input: {} }] },
-      { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: 'ok' }] },
-    ];
-    const out = applyActiveTurnProjection(result, activeTurn, true);
-    expect(out.activeTurn).toBe(activeTurn); // 同一个引用：不做任何改写
-    expect(out.messages).toBe(result.messages);
+describe('findActiveTurnStart', () => {
+  it('取最后一条 user 的下标', () => {
+    expect(findActiveTurnStart(INPUT)).toBe(2);
+  });
+
+  it('没有 user 消息时返回 -1', () => {
+    expect(findActiveTurnStart([{ role: 'assistant', content: 'x' }])).toBe(-1);
+    expect(findActiveTurnStart([])).toBe(-1);
+  });
+});
+
+describe('preserveActiveTurnTail', () => {
+  it('未开启投影时原样返回（零开销，不做任何克隆）', () => {
+    const result = { messages: [{ role: 'user', content: '被改写' }], estimatedTokens: 1 };
+    expect(preserveActiveTurnTail(result, INPUT, false)).toBe(result);
+  });
+
+  it('尾部已合规时原样返回（不产生多余对象）', () => {
+    const result = { messages: INPUT.map((m) => ({ ...m })), estimatedTokens: 10 };
+    const out = preserveActiveTurnTail(result, INPUT, true);
+    expect(out).toBe(result);
+  });
+
+  it('允许 toolResult 仅 content 变化（宿主允许的唯一差异）', () => {
+    const messages = INPUT.map((m) => ({ ...m }));
+    messages[4] = {
+      ...messages[4],
+      content: [{ type: 'text', text: 'stubbed' }],
+      details: undefined,
+    } as never;
+    const result = { messages, estimatedTokens: 10 };
+    expect(preserveActiveTurnTail(result, INPUT, true)).toBe(result);
+  });
+
+  it('主动轮内 assistant 被改写时用入参原文还原尾部', () => {
+    const messages = INPUT.map((m) => ({ ...m }));
+    // 模拟「工具载荷打桩」误改到 assistant 的 tool_use input
+    messages[3] = { role: 'assistant', content: [{ type: 'tool_use', id: 't1', name: 'read', input: {} }] };
+    const result = { messages, estimatedTokens: 10 };
+
+    const out = preserveActiveTurnTail(result, INPUT, true);
+    expect(out).not.toBe(result);
+    // 前缀（历史）保留装配结果，末 3 条还原为主动轮原文
+    expect(out.messages.slice(0, 2)).toEqual(messages.slice(0, 2));
+    expect(out.messages.slice(2)).toEqual(ACTIVE_TURN);
     expect(out.estimatedTokens).toBe(10);
   });
 
-  it('未开启投影时不补字段（轮次起点带 activeTurn 会被宿主判为非法）', () => {
-    const out = applyActiveTurnProjection(result, [{ role: 'user' }], false);
-    expect('activeTurn' in out).toBe(false);
+  it('主动轮被摘要压掉时补齐尾部', () => {
+    const result = { messages: [{ role: 'user', content: '摘要' }], estimatedTokens: 5 };
+    const out = preserveActiveTurnTail(result, INPUT, true);
+    // 结果比主动轮还短 → 直接返回主动轮原文
+    expect(out.messages).toEqual(ACTIVE_TURN);
   });
 
-  it('开启但本次不是 mid-turn（宿主未注入 activeTurn）时不补字段', () => {
-    expect('activeTurn' in applyActiveTurnProjection(result, undefined, true)).toBe(false);
-    expect('activeTurn' in applyActiveTurnProjection(result, null, true)).toBe(false);
+  it('主动轮超出结果长度时不做越界切片', () => {
+    const result = { messages: [HISTORY[0], HISTORY[1]], estimatedTokens: 5 };
+    const out = preserveActiveTurnTail(result, INPUT, true);
+    expect(out.messages).toEqual(ACTIVE_TURN);
   });
 
-  it('空数组是合法的活动轮（工具调用中无消息）—— 必须保留', () => {
-    const out = applyActiveTurnProjection(result, [], true);
-    expect(Array.isArray(out.activeTurn)).toBe(true);
-    expect((out.activeTurn as unknown[]).length).toBe(0);
+  it('入参为空 / 无 user 消息时原样返回', () => {
+    const result = { messages: [{ role: 'assistant', content: 'x' }], estimatedTokens: 1 };
+    expect(preserveActiveTurnTail(result, [], true)).toBe(result);
+    expect(preserveActiveTurnTail(result, undefined, true)).toBe(result);
+    expect(preserveActiveTurnTail(result, [{ role: 'assistant', content: 'x' }], true)).toBe(result);
+  });
+
+  it('结果 messages 非法（非数组）时不臆造，交宿主按既有规则报错', () => {
+    const result = { messages: undefined, estimatedTokens: 1 };
+    expect(preserveActiveTurnTail(result as never, INPUT, true)).toBe(result);
   });
 });
+
 
 describe('shouldRequestHostCompaction', () => {
   const base = { enabled: true, usedTokens: 90_000, windowTokens: 128_000, overflowRatio: 0.8 };

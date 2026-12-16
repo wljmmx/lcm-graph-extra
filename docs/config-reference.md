@@ -312,12 +312,12 @@ OpenClaw SDK 2026.12.11 新增。**默认全部关闭**，不配置时行为与�
 
 | 配置项 | 类型 | 默认值 | 说明 |
 |--------|------|--------|------|
-| `assemble.activeTurnProjection` | `boolean` | `false` | 声明 `info.activeTurnProjection = "tool-results"`，让宿主在**工具循环内**每次模型请求前再次调用 `assemble`（注入 `params.activeTurn` 与 `params.budget`）。本插件对活动轮**原样回显**，不修改任何消息，只用于获得被咨询的机会与实测预算 |
-| `assemble.requestCompaction` | `boolean` | `false` | mid-turn 装配时，若「装配后估算 + 预留」超过输入溢出阈值，返回 `requestCompaction: true`，请求宿主在下一个工具边界执行 `compact({ force: true, reason: "budget" })`。**依赖上一项才有 mid-turn 装配** |
+| `assemble.activeTurnProjection` | `boolean` | `false` | 声明 `info.activeTurnProjection = "tool-results"`。宿主 mid-turn 装配会把主动轮（被接纳的用户消息及其后的全部 assistant / tool / runtime-context 消息）**拼在 `params.messages` 末尾**传给引擎，并注入 `params.budget`；本插件保证返回结果末尾 N 条与主动轮一致，仅在必要时用入参原文还原尾部 |
+| `assemble.requestCompaction` | `boolean` | `false` | mid-turn 装配时，若「装配后估算 + 预留」超过输入溢出阈值，返回 `requestCompaction: true`，请求宿主在下一个 settled 工具边界执行 `compact({ force: true, reason: "budget" })`。**不依赖** `activeTurnProjection`：宿主无条件传入 `budget` 并采纳该信号 |
 
 > 判定口径：只用本插件装配后的本地估算，不读 `budget.promptTokens`（那是上一请求的实测值，本轮可能已压缩过，用它会造成压缩乒乓）；宿主已返回 `budget.compactionDeclined` 时不再请求。
 >
-> 风险提示：`activeTurnProjection` 一旦声明，宿主会校验返回的 `activeTurn` 是否覆盖本轮所有 assistant tool call —— 本插件原样回显即满足，但若后续改动装配逻辑（例如丢弃工具调用），必须同步关闭该开关。
+> 协议风险提示：声明 `activeTurnProjection` 后，宿主取 `result.messages` 末 N 条与主动轮逐条深比较，**只允许 `toolResult` 的 `content` 变化**。任何其它差异（例如把主动轮内的 assistant 消息替换成摘要、或改写 `tool_use` 的 `input`）都会被判非法，该请求降级为「未装配历史」并记 warn。本插件已用 `preserveActiveTurnTail` 兜底还原，但若后续改动装配流程的尾部行为，仍需回归此项。
 
 ---
 

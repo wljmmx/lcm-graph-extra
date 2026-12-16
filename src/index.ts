@@ -85,7 +85,7 @@ const lastAssembleExpIdsBySession = new Map<string, { ids: Array<{ id: string; s
 // R-1: evaluateOutputQuality 已提取到 src/after-turn/quality.ts
 // R-1: assemble 核心逻辑已提取到 src/assemble/index.ts
 import { assemble as assembleCore } from './assemble/index.js';
-import { applyActiveTurnProjection } from './assemble/host-signals.js';
+import { preserveActiveTurnTail } from './assemble/host-signals.js';
 import type { AssembleContext } from './assemble/types.js';
 // R-1: afterTurn 核心逻辑已提取到 src/after-turn/index.ts
 import { afterTurn as afterTurnCore } from './after-turn/index.js';
@@ -1009,13 +1009,13 @@ const pluginEntry: any = definePluginEntry({
         // （蒸馏 / 债务压缩）让路，避免与主模型生成在本地 Ollama 串行排队争抢。
         beginMainTurn(String((params as any)?.sessionKey ?? (params as any)?.session_id ?? ''));
 
-        // SDK 2026.12.11：声明 activeTurnProjection 后，mid-turn 装配必须回传
-        // `activeTurn`，且该值需覆盖本轮所有 assistant tool call。本插件不投影、
-        // 不改任何消息内容 —— 原样回显即满足「覆盖全部 tool call」与「仅允许改
-        // tool result 的 content」两条硬约束。降级/超时出口同样回显，避免宿主
-        // 因结果缺 activeTurn 而把请求判为未装配。
-        const _echoActiveTurn = (r: Record<string, unknown>): any =>
-          applyActiveTurnProjection(r, (params as any)?.activeTurn, _activeTurnProjection);
+        // SDK 2026.12.11 activeTurnProjection 协议：
+        //   宿主 mid-turn 装配把主动轮**拼在 params.messages 末尾**（入参无
+        //   activeTurn 字段），随后取 `result.messages.slice(-N)` 与主动轮逐条
+        //   深比较，只允许 toolResult 的 content 变化；任何其它差异都会抛错并
+        //   降级为「未装配历史」。故这里必须保障尾部 N 条不被本插件改写。
+        const _guardActiveTurn = (r: Record<string, unknown>): any =>
+          preserveActiveTurnTail(r, (params as any)?.messages, _activeTurnProjection);
 
         // 捕获活跃模型 ID，供 compact 回查模型实际上下文窗口
         const modelId = typeof params.model === "string" ? params.model : "";
@@ -1072,7 +1072,7 @@ const pluginEntry: any = definePluginEntry({
           } catch (initErr) {
             const msg = initErr instanceof Error ? initErr.message : String(initErr);
             logger?.warn?.("assemble: init failed, returning empty", { err: msg });
-            return _echoActiveTurn({
+            return _guardActiveTurn({
               messages: params.messages ?? [],
               estimatedTokens: 0,
               systemPromptAddition: undefined,
@@ -1121,7 +1121,7 @@ const pluginEntry: any = definePluginEntry({
             deadlineMs: _assembleDeadlineMs,
             sessionKey: params.sessionKey,
           });
-          return _echoActiveTurn({
+          return _guardActiveTurn({
             messages: params.messages ?? [],
             estimatedTokens: 0,
             systemPromptAddition: undefined,
@@ -1130,7 +1130,7 @@ const pluginEntry: any = definePluginEntry({
             degradedReasons: ["assemble_deadline_exceeded"],
           });
         }
-        return _echoActiveTurn(outcome.value);
+        return _guardActiveTurn(outcome.value);
       },
 
       async afterTurn(params: any) {
